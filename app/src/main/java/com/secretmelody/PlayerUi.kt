@@ -75,8 +75,12 @@ fun rememberProgress(player: Player, everyMs: Long = 500): Pair<Long, Long> {
 }
 
 fun Player.playList(tracks: List<Track>, index: Int) {
-    setMediaItems(tracks.map { it.toMediaItem() }, index, 0L)
-    prepare()
+    val items = tracks.map { it.toMediaItem() }
+    // The song already loaded, tapped again (often while it is still loading): keep it going instead of starting over.
+    val same = mediaItemCount == items.size && currentMediaItemIndex == index && currentMediaItem?.mediaId == items.getOrNull(index)?.mediaId
+    if (!same) setMediaItems(items, index, 0L)
+    if (playbackState == Player.STATE_IDLE) prepare()
+    if (playbackState == Player.STATE_ENDED) seekToDefaultPosition()
     play()
 }
 

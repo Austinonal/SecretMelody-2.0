@@ -281,11 +281,15 @@ fun App(
     }
 
     fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
-    val onPlay: (List<Track>, Int) -> Unit = { l, i -> player?.playList(l, i) }
+    // A tap while the player is still connecting (app just opened) is kept and run once it connects, not lost.
+    var waiting by remember { mutableStateOf<((Player) -> Unit)?>(null) }
+    LaunchedEffect(player) { player?.let { p -> waiting?.invoke(p); waiting = null } }
+    fun withPlayer(action: (Player) -> Unit) { if (player != null) action(player) else waiting = action }
+    val onPlay: (List<Track>, Int) -> Unit = { l, i -> withPlayer { it.playList(l, i) } }
     val onShuffle: (List<Track>) -> Unit = { l ->
-        if (l.isNotEmpty() && player != null) {
-            player.shuffleModeEnabled = true
-            player.playList(l, Random.nextInt(l.size))
+        if (l.isNotEmpty()) withPlayer { p ->
+            p.shuffleModeEnabled = true
+            p.playList(l, Random.nextInt(l.size))
         }
     }
     val onOpen: (TrackGroup) -> Unit = { g ->
@@ -312,7 +316,7 @@ fun App(
     }
     val actions = TrackActions(
         playNext = { t ->
-            player?.playNext(t)
+            withPlayer { it.playNext(t) }
             toast("จะเล่น \"${t.title}\" ต่อจากเพลงนี้")
         },
         isLiked = { library.isLiked(it.key) },

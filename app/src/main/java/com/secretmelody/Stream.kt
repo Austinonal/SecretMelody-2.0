@@ -10,6 +10,7 @@ import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import org.json.JSONObject
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -17,6 +18,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 
 // YouTube songs are played straight from YouTube without being saved: a Track whose key is "yt:<video id>" and
 // whose address is ytstream://<video id>, turned into a real stream address by the player only when it plays.
@@ -99,17 +102,38 @@ fun searchYoutube(query: String): List<Track> {
 class StreamResolver(private val context: Context) : ResolvingDataSource.Resolver {
     private class Found(val url: String, val headers: Map<String, String>, val until: Long)
     private val found = ConcurrentHashMap<String, Found>()
+    private val running = ConcurrentHashMap<String, FutureTask<Found>>() // lookups in progress, one per song
 
     override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
         if (dataSpec.uri.scheme != YT_SCHEME) return dataSpec
         val id = dataSpec.uri.host ?: throw IOException("no video id")
-        val f = found[id]?.takeIf { it.until > System.currentTimeMillis() } ?: lookUp(id).also { found[id] = it }
+        val f = get(id)
         return dataSpec.buildUpon().setUri(Uri.parse(f.url)).setHttpRequestHeaders(f.headers).build()
     }
 
     /** Looks the next song up ahead of time, so it starts without yt-dlp's few-second wait. Blocking. */
     fun prefetch(id: String) {
-        if (found[id]?.until?.let { it > System.currentTimeMillis() } != true) runCatching { found[id] = lookUp(id) }
+        runCatching { get(id) }
+    }
+
+    /**
+     * The cached address, or one lookup shared by everyone asking: a tap on a song being prefetched, or tapped twice,
+     * waits for the yt-dlp run already going instead of starting a second one that competes for the CPU.
+     */
+    private fun get(id: String): Found {
+        found[id]?.takeIf { it.until > System.currentTimeMillis() }?.let { return it }
+        val mine = FutureTask { lookUp(id).also { found[id] = it } }
+        val task = running.putIfAbsent(id, mine) ?: mine.also {
+            try { it.run() } finally { running.remove(id, it) }
+        }
+        try {
+            return task.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("cancelled")
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        }
     }
 
     /** The address stopped working (it expired, or the phone changed network): look it up again next time. */

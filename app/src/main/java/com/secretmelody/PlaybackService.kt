@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.MoreExecutors
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
@@ -45,6 +46,8 @@ class PlaybackService : MediaLibraryService() {
     private var session: MediaLibrarySession? = null
     private val io = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
     private val prefetcher = Executors.newSingleThreadExecutor() // its own thread: a lookup takes seconds, don't hold up Android Auto
+    // File writes go here, in order: the main thread also takes every play/skip tap, so it must not wait on the disk.
+    private val disk = Executors.newSingleThreadExecutor()
     private lateinit var resolver: StreamResolver
     private var retried: String? = null // the song whose YouTube address was looked up again after an error
     private var fadeOn = false
@@ -65,12 +68,13 @@ class PlaybackService : MediaLibraryService() {
         override fun run() {
             val player = session?.player
             if (player?.isPlaying == true) {
-                PlayLog.beat(filesDir)
-                ResumeStore.save(filesDir, player)
+                disk.execute { PlayLog.beat(filesDir) }
+                saveResume(player)
                 player.currentMediaItem?.mediaId?.let { id ->
                     // A play counts after 30 s of real listening, not on every queue change.
                     listenedThisSong += 5
-                    PlayStats.add(filesDir, id, 5, play = listenedThisSong == 30L)
+                    val play = listenedThisSong == 30L
+                    disk.execute { PlayStats.add(filesDir, id, 5, play) }
                 }
             }
             handler.postDelayed(this, 5_000)
@@ -98,7 +102,7 @@ class PlaybackService : MediaLibraryService() {
                 true, // pause for calls and other apps (audio focus)
             )
             .setHandleAudioBecomingNoisy(true) // pause when headphones are unplugged
-            .setWakeMode(C.WAKE_MODE_LOCAL) // keep the CPU awake while playing with the screen off
+            .setWakeMode(C.WAKE_MODE_NETWORK) // keep the CPU and Wi-Fi awake with the screen off, or YouTube songs stall
             .build()
         exo = player
         val audio = AudioStore.read(filesDir)
@@ -109,8 +113,8 @@ class PlaybackService : MediaLibraryService() {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 listenedThisSong = 0
                 val id = mediaItem?.mediaId ?: return
-                runCatching { recordPlay(filesDir, id) }
-                ResumeStore.save(filesDir, player)
+                disk.execute { runCatching { recordPlay(filesDir, id) } }
+                saveResume(player)
                 prefetchNext(player)
             }
 
@@ -126,8 +130,8 @@ class PlaybackService : MediaLibraryService() {
                     retried = id
                     resolver.forget(id.removePrefix(YT_KEY))
                     player.prepare()
-                } else if (error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND && player.hasNextMediaItem()) {
-                    // A saved queue can hold a file deleted since: skip it rather than stop on it.
+                } else if (!id.startsWith(YT_KEY) && player.hasNextMediaItem()) {
+                    // A file deleted since it was queued, or one the phone can't decode: skip it rather than stop the music on it.
                     player.seekToNextMediaItem()
                     player.prepare()
                 }
@@ -143,8 +147,8 @@ class PlaybackService : MediaLibraryService() {
                 if (isPlaying) restartFader()
                 if (!isPlaying) {
                     player.pauseAtEndOfMediaItems = false // an "end of this song" timer is used up (or cancelled by pausing)
-                    PlayLog.stopped(filesDir)
-                    ResumeStore.save(filesDir, player)
+                    disk.execute { PlayLog.stopped(filesDir) }
+                    saveResume(player)
                 }
             }
         })
@@ -245,6 +249,11 @@ class PlaybackService : MediaLibraryService() {
         handler.post(heartbeat)
     }
 
+    private fun saveResume(player: Player) {
+        val state = ResumeStore.snapshot(player) ?: return
+        disk.execute { ResumeStore.write(filesDir, state) }
+    }
+
     private fun restartFader() {
         handler.removeCallbacks(fader)
         handler.post(fader)
@@ -309,7 +318,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = session?.player
         val playing = player?.isPlaying == true
-        PlayLog.swiped(filesDir, playing)
+        disk.execute { PlayLog.swiped(filesDir, playing) }
         // Keep going if music is playing (or about to); stop only when idle, so an idle service doesn't linger.
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
     }
@@ -320,7 +329,9 @@ class PlaybackService : MediaLibraryService() {
         handler.removeCallbacks(fader)
         handler.removeCallbacks(heartbeat)
         handler.removeCallbacks(sleep)
-        session?.player?.let { ResumeStore.save(filesDir, it) }
+        session?.player?.let(::saveResume)
+        disk.shutdown()
+        disk.awaitTermination(1, TimeUnit.SECONDS) // the last position must reach the file before the process can go
         effects?.release()
         session?.run {
             player.release()

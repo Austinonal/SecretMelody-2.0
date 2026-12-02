@@ -36,9 +36,9 @@ object ResumeStore {
 
     fun read(dir: File): ResumeState? = runCatching { decodeResume(file(dir).readText()) }.getOrNull()
 
-    /** Called on the player's thread: snapshot the queue and write it out. */
-    fun save(dir: File, player: Player) {
-        if (player.mediaItemCount == 0) return
+    /** On the player's thread: the queue and position now, null if empty. Write it with [write] off that thread. */
+    fun snapshot(player: Player): ResumeState? {
+        if (player.mediaItemCount == 0) return null
         val all = (0 until player.mediaItemCount).map { i ->
             val m = player.getMediaItemAt(i)
             val md = m.mediaMetadata
@@ -51,7 +51,10 @@ object ResumeStore {
         val items = all.filter { it.uri.isNotEmpty() }
         // Count only the kept songs before the current one, or a dropped song would make it resume on the wrong one.
         val index = all.take(player.currentMediaItemIndex).count { it.uri.isNotEmpty() }
-        val state = ResumeState(index, player.currentPosition, items)
+        return ResumeState(index, player.currentPosition, items)
+    }
+
+    fun write(dir: File, state: ResumeState) {
         runCatching {
             val tmp = File(dir, "resume.txt.tmp")
             tmp.writeText(state.encode())
